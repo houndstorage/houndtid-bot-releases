@@ -177,18 +177,27 @@ jobs:
       - name: Build MSIX
         shell: pwsh
         run: |
-          $sdks = @(Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
-            Where-Object { $_.Directory.Name -eq "x64" } | Sort-Object FullName -Descending)
-          if (!$sdks) { throw "MakeAppx not found" }
-          $success = $false
-          foreach ($sdk in $sdks) {
-            $version = $sdk.Directory.Parent.Name
-            Write-Host "Trying SDK $version"
-            & $sdk.FullName pack /v /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 |
-              Tee-Object -FilePath "C:\ht\makeappx-$version.log"
-            if ($LASTEXITCODE -eq 0) { $success = $true; break }
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe | Where-Object { $_.Directory.Name -eq "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$sdk) { throw "MakeAppx not found" }
+          $root = "C:\ht\app"
+          $manifest = Join-Path $root "AppxManifest.xml"
+          $suspect = Get-ChildItem -LiteralPath $root -Recurse -File -Force | Where-Object { $_.Name -eq "[Content_Types].xml" }
+          foreach ($file in $suspect) {
+            $relative = [IO.Path]::GetRelativePath($root,$file.FullName)
+            $probe = @("[Files]", ('"' + $manifest + '" "AppxManifest.xml"'), ('"' + $file.FullName + '" "' + $relative + '"'))
+            $probe | Set-Content C:\ht\probe.txt -Encoding unicode
+            & $sdk.FullName pack /nv /v /f C:\ht\probe.txt /p C:\ht\probe.msix /o 2>&1 | Tee-Object -FilePath C:\ht\makeappx-probe.log
+            Write-Host "Special filename probe exit: $LASTEXITCODE"
           }
-          if (!$success) { throw "All available SDK packaging attempts failed" }
+          # Directory mode avoids mapping-file parsing and retains the entire payload.
+          & $sdk.FullName pack /v /d $root /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 | Tee-Object -FilePath C:\ht\makeappx-directory.log
+          if ($LASTEXITCODE -ne 0) { throw "Directory-mode MSIX packaging failed; inspect probe diagnostics" }
+          & $sdk.FullName unpack /p C:\ht\Houndtid-Alpha-x64.msix /d C:\ht\verified /o
+          if ($LASTEXITCODE -ne 0) { throw "MSIX unpack verification failed" }
+          foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
+            $relative = [IO.Path]::GetRelativePath($root,$file.FullName)
+            if (!(Test-Path -LiteralPath (Join-Path C:\ht\verified $relative))) { throw "Missing packaged file: $relative" }
+          }
 
           Get-Item C:\ht\Houndtid-Alpha-x64.msix
           Get-FileHash C:\ht\Houndtid-Alpha-x64.msix
