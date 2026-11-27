@@ -1,0 +1,46 @@
+name: Package Houndtid Alpha
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download Houndtid Alpha
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo houndstorage/houndtid-bot-releases --pattern "houndtid-alpha-0.1.6-alpha.2-win-x64.exe" --dir installer
+          if ($LASTEXITCODE -ne 0) {
+            throw "Download failed"
+          }
+
+      - name: Inspect installer
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem installer -Filter *.exe | Select-Object -First 1
+          Get-FileHash $exe.FullName
+          $seven = "C:\Program Files\7-Zip\7z.exe"
+          & $seven l $exe.FullName
+          & $seven x $exe.FullName "-oextracted" -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "Extraction failed"
+          }
+          Get-ChildItem extracted -Recurse |
+            Select-Object FullName, Length |
+            Out-File inspection.txt
+          Get-Content inspection.txt
+
+      - name: Upload inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: houndtid-inspection
+          path: inspection.txt
+          retention-days: 1
