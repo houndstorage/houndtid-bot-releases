@@ -7,9 +7,9 @@ permissions:
   contents: read
 
 jobs:
-  inspect:
+  package:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - name: Download Houndtid Alpha
@@ -22,25 +22,121 @@ jobs:
             throw "Download failed"
           }
 
-      - name: Inspect installer
+      - name: Extract application
         shell: pwsh
         run: |
-          $exe = Get-ChildItem installer -Filter *.exe | Select-Object -First 1
-          Get-FileHash $exe.FullName
           $seven = "C:\Program Files\7-Zip\7z.exe"
-          & $seven l $exe.FullName
+          $exe = Get-ChildItem installer -Filter *.exe | Select-Object -First 1
           & $seven x $exe.FullName "-oextracted" -y
           if ($LASTEXITCODE -ne 0) {
-            throw "Extraction failed"
+            throw "Installer extraction failed"
           }
-          Get-ChildItem extracted -Recurse |
-            Select-Object FullName, Length |
-            Out-File inspection.txt
-          Get-Content inspection.txt
 
-      - name: Upload inspection report
+          $archive = Get-ChildItem extracted -Recurse -Filter app-64.7z | Select-Object -First 1
+          if (!$archive) {
+            throw "Application archive not found"
+          }
+
+          & $seven x $archive.FullName "-opackage" -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "Application extraction failed"
+          }
+
+          Get-ChildItem package
+
+      - name: Generate package manifest
+        shell: pwsh
+        run: |
+          $app = Get-ChildItem package -Filter "Houndtid Alpha.exe" | Select-Object -First 1
+          if (!$app) {
+            throw "Main executable not found"
+          }
+
+          New-Item -ItemType Directory -Force package\Assets
+
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($app.FullName)
+          $bitmap = $icon.ToBitmap()
+
+          foreach ($size in @(44,150,50)) {
+            $image = [System.Drawing.Bitmap]::new($bitmap,$size,$size)
+            $image.Save("$PWD\package\Assets\Logo$size.png",[System.Drawing.Imaging.ImageFormat]::Png)
+            $image.Dispose()
+          }
+
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <Package
+            xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+            xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+            xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+            IgnorableNamespaces="uap rescap">
+
+            <Identity
+              Name="WesamoyoLouis.HoundtidAlpha"
+              Publisher="CN=18798639-8EEB-4DBF-851E-2687E9339C26"
+              Version="0.1.6.0"
+              ProcessorArchitecture="x64" />
+
+            <Properties>
+              <DisplayName>Houndtid Alpha</DisplayName>
+              <PublisherDisplayName>WesamoyoLouis</PublisherDisplayName>
+              <Logo>Assets\Logo50.png</Logo>
+            </Properties>
+
+            <Dependencies>
+              <TargetDeviceFamily
+                Name="Windows.Desktop"
+                MinVersion="10.0.17763.0"
+                MaxVersionTested="10.0.26100.0" />
+            </Dependencies>
+
+            <Resources>
+              <Resource Language="en-us" />
+            </Resources>
+
+            <Applications>
+              <Application
+                Id="HoundtidAlpha"
+                Executable="$($app.Name)"
+                EntryPoint="Windows.FullTrustApplication">
+                <uap:VisualElements
+                  DisplayName="Houndtid Alpha"
+                  Description="Houndtid Alpha"
+                  BackgroundColor="transparent"
+                  Square150x150Logo="Assets\Logo150.png"
+                  Square44x44Logo="Assets\Logo44.png" />
+              </Application>
+            </Applications>
+
+            <Capabilities>
+              <rescap:Capability Name="runFullTrust" />
+            </Capabilities>
+
+          </Package>
+          "@ | Set-Content package\AppxManifest.xml -Encoding utf8
+
+      - name: Build MSIX
+        shell: pwsh
+        run: |
+          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
+            Where-Object { $_.Directory.Name -eq "x64" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+
+          if (!$makeappx) {
+            throw "MakeAppx not found"
+          }
+
+          & $makeappx.FullName pack /d package /p Houndtid-Alpha-x64.msix /o
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSIX packaging failed"
+          }
+
+      - name: Upload MSIX package
         uses: actions/upload-artifact@v4
         with:
-          name: houndtid-inspection
-          path: inspection.txt
-          retention-days: 1
+          name: Houndtid-Alpha-MSIX
+          path: Houndtid-Alpha-x64.msix
+          retention-days: 7
