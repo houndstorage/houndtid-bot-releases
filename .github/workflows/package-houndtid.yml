@@ -129,6 +129,38 @@ jobs:
           </Package>
           "@ | Set-Content "$root\AppxManifest.xml" -Encoding utf8
 
+      - name: Preserve Word template as standard DOCX archive
+        shell: pwsh
+        run: |
+          $python = "C:\ht\app\resources\runtime\primary-runtime\dependencies\python"
+          $templates = Join-Path $python "Lib\site-packages\docx\templates"
+          $expanded = Join-Path $templates "default-docx-template"
+          $archive = Join-Path $templates "default.docx"
+          if (!(Test-Path -LiteralPath $expanded)) { throw "Expected expanded template not found" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $rebuilt = Join-Path $templates "houndtid-preserved-template.docx"
+          [IO.Compression.ZipFile]::CreateFromDirectory($expanded,$rebuilt)
+          $zip = [IO.Compression.ZipFile]::OpenRead($rebuilt)
+          try {
+            foreach ($file in (Get-ChildItem -LiteralPath $expanded -Recurse -File -Force)) {
+              $relative = [IO.Path]::GetRelativePath($expanded,$file.FullName).Replace('\','/')
+              $entry = $zip.GetEntry($relative)
+              if (!$entry) { throw "Template archive missing $relative" }
+              $stream = $entry.Open()
+              try {
+                $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream))
+                if ($hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) { throw "Template hash mismatch: $relative" }
+              } finally { $stream.Dispose() }
+            }
+          } finally { $zip.Dispose() }
+          # Keep the original default.docx if present; retain the expanded template bytes in a separate archive.
+          if (!(Test-Path -LiteralPath $archive)) { Copy-Item -LiteralPath $rebuilt -Destination $archive }
+          $references = @(Get-ChildItem -LiteralPath (Join-Path $python "Lib\site-packages\docx") -Recurse -File -Filter *.py | Select-String -SimpleMatch "default-docx-template")
+          if ($references.Count -gt 0) { $references | Write-Host; throw "Expanded template has explicit Python references; adapt loader before packaging" }
+          Remove-Item -LiteralPath $expanded -Recurse -Force
+          & (Join-Path $python "python.exe") -c "from docx import Document; import io; d=Document(); d.add_paragraph('Houndtid MSIX test'); b=io.BytesIO(); d.save(b); b.seek(0); assert Document(b).paragraphs[-1].text == 'Houndtid MSIX test'; Document(r'$rebuilt'); print('DOCX creation and preserved template verified')"
+          if ($LASTEXITCODE -ne 0) { throw "Bundled Python DOCX smoke test failed" }
+
       - name: Diagnose files and generate mapping
         shell: pwsh
         run: |
@@ -181,43 +213,8 @@ jobs:
           if (!$sdk) { throw "MakeAppx not found" }
           $root = "C:\ht\app"
           $manifest = Join-Path $root "AppxManifest.xml"
-          $payload = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | Where-Object { $_.FullName -ne $manifest })
-          $script:probeId = 0
-          function Test-Payload($items) {
-            $script:probeId++
-            $id = $script:probeId
-            $map = @("[Files]", ('"' + $manifest + '" "AppxManifest.xml"'))
-            $map += @($items | ForEach-Object { '"' + $_.FullName + '" "' + [IO.Path]::GetRelativePath($root,$_.FullName) + '"' })
-            $map | Set-Content C:\ht\probe.txt -Encoding unicode
-            & $sdk.FullName pack /nv /f C:\ht\probe.txt /p C:\ht\probe.msix /o *> "C:\ht\makeappx-probe-$id.log"
-            $ok = $LASTEXITCODE -eq 0
-            Write-Host "Probe $id ($($items.Count) files): $ok"
-            return $ok
-          }
-          function Find-Failure($items) {
-            if ($items.Count -eq 1) {
-              Write-Host "ISOLATED FAILING FILE: $($items[0].FullName)"
-              return
-            }
-            $mid = [int][Math]::Floor($items.Count / 2)
-            $left = @($items[0..($mid-1)])
-            $right = @($items[$mid..($items.Count-1)])
-            $leftOK = Test-Payload $left
-            $rightOK = Test-Payload $right
-            if (!$leftOK) { Find-Failure $left }
-            if (!$rightOK) { Find-Failure $right }
-            if ($leftOK -and $rightOK) {
-              Write-Host "INTERACTION FAILURE: both halves pass independently"
-              $items.FullName | Set-Content "C:\ht\interaction-$script:probeId.txt"
-            }
-          }
-          if (!(Test-Payload $payload)) {
-            Find-Failure $payload
-            throw "Payload isolation completed; inspect isolated file or interaction diagnostics"
-          }
-          # If disabling semantic validation changes the result, retain the probe for diagnosis only.
-          & $sdk.FullName pack /v /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o
-          if ($LASTEXITCODE -ne 0) { throw "Full validation failed despite successful diagnostic probe" }
+          & $sdk.FullName pack /v /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 | Tee-Object -FilePath C:\ht\makeappx-final.log
+          if ($LASTEXITCODE -ne 0) { throw "MSIX packaging failed" }
 
           & $sdk.FullName unpack /p C:\ht\Houndtid-Alpha-x64.msix /d C:\ht\verified /o
           if ($LASTEXITCODE -ne 0) { throw "MSIX unpack verification failed" }
