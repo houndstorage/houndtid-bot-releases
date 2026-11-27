@@ -49,6 +49,18 @@ jobs:
 
           Get-ChildItem C:\ht\app
 
+      - name: Remove unnecessary Pandas tests
+        shell: pwsh
+        run: |
+          $tests = "C:\ht\app\resources\runtime\primary-runtime\dependencies\python\Lib\site-packages\pandas\tests"
+
+          if (Test-Path -LiteralPath $tests) {
+            Remove-Item -LiteralPath $tests -Recurse -Force
+            Write-Host "Pandas test suite removed."
+          } else {
+            Write-Host "No Pandas tests found."
+          }
+
       - name: Generate package manifest
         shell: pwsh
         run: |
@@ -184,7 +196,11 @@ jobs:
           & $makeappx.FullName pack /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 |
             Tee-Object -FilePath C:\ht\makeappx-log.txt
 
-          if ($LASTEXITCODE -ne 0) {
+          $exitCode = $LASTEXITCODE
+
+          if ($exitCode -ne 0) {
+            Write-Host "Last 30 packaging log lines:"
+            Get-Content C:\ht\makeappx-log.txt -Tail 30
             throw "MSIX packaging failed"
           }
 
