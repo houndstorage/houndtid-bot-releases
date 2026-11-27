@@ -3,6 +3,9 @@ name: Package Houndtid Alpha
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/package-houndtid.yml']
 
 permissions:
   contents: read
@@ -48,18 +51,6 @@ jobs:
           }
 
           Get-ChildItem C:\ht\app
-
-      - name: Remove unnecessary Pandas tests
-        shell: pwsh
-        run: |
-          $tests = "C:\ht\app\resources\runtime\primary-runtime\dependencies\python\Lib\site-packages\pandas\tests"
-
-          if (Test-Path -LiteralPath $tests) {
-            Remove-Item -LiteralPath $tests -Recurse -Force
-            Write-Host "Pandas test suite removed."
-          } else {
-            Write-Host "No Pandas tests found."
-          }
 
       - name: Generate package manifest
         shell: pwsh
@@ -149,10 +140,12 @@ jobs:
 
           $report = [System.Collections.Generic.List[string]]::new()
           $issues = 0
+          $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
           foreach ($file in $files) {
             $relative = [System.IO.Path]::GetRelativePath($root,$file.FullName)
 
+            if (!$seen.Add($relative)) { throw "Duplicate package path: $relative" }
             $report.Add("$($file.FullName.Length) | $relative")
 
             foreach ($part in ($relative -split '\\')) {
@@ -184,25 +177,18 @@ jobs:
       - name: Build MSIX
         shell: pwsh
         run: |
-          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
-            Where-Object { $_.Directory.Name -eq "x64" } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-
-          if (!$makeappx) {
-            throw "MakeAppx not found"
+          $sdks = @(Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter makeappx.exe |
+            Where-Object { $_.Directory.Name -eq "x64" } | Sort-Object FullName -Descending)
+          if (!$sdks) { throw "MakeAppx not found" }
+          $success = $false
+          foreach ($sdk in $sdks) {
+            $version = $sdk.Directory.Parent.Name
+            Write-Host "Trying SDK $version"
+            & $sdk.FullName pack /v /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 |
+              Tee-Object -FilePath "C:\ht\makeappx-$version.log"
+            if ($LASTEXITCODE -eq 0) { $success = $true; break }
           }
-
-          & $makeappx.FullName pack /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 |
-            Tee-Object -FilePath C:\ht\makeappx-log.txt
-
-          $exitCode = $LASTEXITCODE
-
-          if ($exitCode -ne 0) {
-            Write-Host "Last 30 packaging log lines:"
-            Get-Content C:\ht\makeappx-log.txt -Tail 30
-            throw "MSIX packaging failed"
-          }
+          if (!$success) { throw "All available SDK packaging attempts failed" }
 
           Get-Item C:\ht\Houndtid-Alpha-x64.msix
           Get-FileHash C:\ht\Houndtid-Alpha-x64.msix
@@ -221,7 +207,7 @@ jobs:
           name: Houndtid-Packaging-Diagnostics
           path: |
             C:\ht\file-report.txt
-            C:\ht\makeappx-log.txt
+            C:\ht\makeappx-*.log
             C:\ht\mapping.txt
           if-no-files-found: ignore
           retention-days: 7
