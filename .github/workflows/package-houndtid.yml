@@ -13,7 +13,7 @@ permissions:
 jobs:
   package:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Download Houndtid Alpha
@@ -181,17 +181,44 @@ jobs:
           if (!$sdk) { throw "MakeAppx not found" }
           $root = "C:\ht\app"
           $manifest = Join-Path $root "AppxManifest.xml"
-          $suspect = Get-ChildItem -LiteralPath $root -Recurse -File -Force | Where-Object { $_.Name -eq "[Content_Types].xml" }
-          foreach ($file in $suspect) {
-            $relative = [IO.Path]::GetRelativePath($root,$file.FullName)
-            $probe = @("[Files]", ('"' + $manifest + '" "AppxManifest.xml"'), ('"' + $file.FullName + '" "' + $relative + '"'))
-            $probe | Set-Content C:\ht\probe.txt -Encoding unicode
-            & $sdk.FullName pack /nv /v /f C:\ht\probe.txt /p C:\ht\probe.msix /o 2>&1 | Tee-Object -FilePath C:\ht\makeappx-probe.log
-            Write-Host "Special filename probe exit: $LASTEXITCODE"
+          $payload = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | Where-Object { $_.FullName -ne $manifest })
+          $script:probeId = 0
+          function Test-Payload($items) {
+            $script:probeId++
+            $id = $script:probeId
+            $map = @("[Files]", ('"' + $manifest + '" "AppxManifest.xml"'))
+            $map += @($items | ForEach-Object { '"' + $_.FullName + '" "' + [IO.Path]::GetRelativePath($root,$_.FullName) + '"' })
+            $map | Set-Content C:\ht\probe.txt -Encoding unicode
+            & $sdk.FullName pack /nv /f C:\ht\probe.txt /p C:\ht\probe.msix /o *> "C:\ht\makeappx-probe-$id.log"
+            $ok = $LASTEXITCODE -eq 0
+            Write-Host "Probe $id ($($items.Count) files): $ok"
+            return $ok
           }
-          # Directory mode avoids mapping-file parsing and retains the entire payload.
-          & $sdk.FullName pack /v /d $root /p C:\ht\Houndtid-Alpha-x64.msix /o 2>&1 | Tee-Object -FilePath C:\ht\makeappx-directory.log
-          if ($LASTEXITCODE -ne 0) { throw "Directory-mode MSIX packaging failed; inspect probe diagnostics" }
+          function Find-Failure($items) {
+            if ($items.Count -eq 1) {
+              Write-Host "ISOLATED FAILING FILE: $($items[0].FullName)"
+              return
+            }
+            $mid = [int][Math]::Floor($items.Count / 2)
+            $left = @($items[0..($mid-1)])
+            $right = @($items[$mid..($items.Count-1)])
+            $leftOK = Test-Payload $left
+            $rightOK = Test-Payload $right
+            if (!$leftOK) { Find-Failure $left }
+            if (!$rightOK) { Find-Failure $right }
+            if ($leftOK -and $rightOK) {
+              Write-Host "INTERACTION FAILURE: both halves pass independently"
+              $items.FullName | Set-Content "C:\ht\interaction-$script:probeId.txt"
+            }
+          }
+          if (!(Test-Payload $payload)) {
+            Find-Failure $payload
+            throw "Payload isolation completed; inspect isolated file or interaction diagnostics"
+          }
+          # If disabling semantic validation changes the result, retain the probe for diagnosis only.
+          & $sdk.FullName pack /v /f C:\ht\mapping.txt /p C:\ht\Houndtid-Alpha-x64.msix /o
+          if ($LASTEXITCODE -ne 0) { throw "Full validation failed despite successful diagnostic probe" }
+
           & $sdk.FullName unpack /p C:\ht\Houndtid-Alpha-x64.msix /d C:\ht\verified /o
           if ($LASTEXITCODE -ne 0) { throw "MSIX unpack verification failed" }
           foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
@@ -218,5 +245,6 @@ jobs:
             C:\ht\file-report.txt
             C:\ht\makeappx-*.log
             C:\ht\mapping.txt
+            C:\ht\interaction-*.txt
           if-no-files-found: ignore
           retention-days: 7
